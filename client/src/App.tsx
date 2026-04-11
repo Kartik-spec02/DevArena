@@ -6,6 +6,7 @@ import Editor from "@monaco-editor/react";
 import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
 import {
   API_BASE_URL,
+  getMyAiFeedback,
   getLeaderboard,
   getMe,
   getTournaments,
@@ -13,24 +14,37 @@ import {
   register,
 } from "./api";
 import type {
+  AiFeedbackItem,
   BattleFinishedPayload,
   BattleReadyPayload,
   LeaderboardUser,
   Tournament,
   User,
 } from "./api";
+import {
+  authBootstrapFailureState,
+  bootstrapFromStoredToken,
+  describeQueueStatus,
+  formatSocketError,
+  phaseToPath,
+} from "./appFlow";
+import type { Difficulty, Phase, SocketErrorPayload } from "./appFlow";
+import Leaderboard from "./components/Leaderboard";
+import RecruiterPortal from "./pages/RecruiterPortal";
 import "./App.css";
-
-type Difficulty = "easy" | "medium" | "hard";
-
-type Phase = "loading" | "auth" | "dashboard" | "queue" | "battle" | "result";
 
 type SubmissionMessage = {
   userId: string;
   passed: boolean;
+  verdict?: string;
+  language?: string;
   engine?: string;
   status?: string;
+  stdout?: string;
   stderr?: string;
+  runtime?: string | number | null;
+  memory?: string | number | null;
+  submittedAt?: number;
 };
 
 type ChatMessage = {
@@ -40,21 +54,33 @@ type ChatMessage = {
   timestamp: number;
 };
 
+type BattleStatePayload = {
+  roomId: string;
+  difficulty: Difficulty;
+  startedAt: number;
+  endsAt: number;
+  problem: BattleReadyPayload["problem"];
+  players: BattleReadyPayload["players"];
+  chats: ChatMessage[];
+  submissions: SubmissionMessage[];
+};
+
 const TOKEN_KEY = "devarena-token";
 
-function phaseToPath(phase: Phase): string {
-  if (phase === "auth") return "/auth";
-  if (phase === "dashboard") return "/dashboard";
-  if (phase === "queue") return "/queue";
-  if (phase === "battle") return "/battle";
-  if (phase === "result") return "/result";
-  return "/auth";
+function getInitialToken(): string {
+  if (typeof window === "undefined") {
+    return "";
+  }
+
+  return localStorage.getItem(TOKEN_KEY) || "";
 }
+
+const initialBootstrap = bootstrapFromStoredToken(getInitialToken());
 
 function App() {
   const navigate = useNavigate();
-  const [phase, setPhase] = useState<Phase>("loading");
-  const [token, setToken] = useState<string>("");
+  const [token, setToken] = useState<string>(initialBootstrap.token);
+  const [phase, setPhase] = useState<Phase>(initialBootstrap.phase);
   const [user, setUser] = useState<User | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardUser[]>([]);
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
@@ -63,9 +89,12 @@ function App() {
 
   const [username, setUsername] = useState<string>("");
   const [password, setPassword] = useState<string>("");
+  const [role, setRole] = useState<"developer" | "recruiter">("developer");
+  const [languages, setLanguages] = useState<string>("javascript");
 
   const [difficulty, setDifficulty] = useState<Difficulty>("easy");
   const [queueStatus, setQueueStatus] = useState<string>("idle");
+  const [connectionStatus, setConnectionStatus] = useState<string>("");
 
   const [socket, setSocket] = useState<Socket | null>(null);
   const [battle, setBattle] = useState<BattleReadyPayload | null>(null);
@@ -76,9 +105,14 @@ function App() {
   );
   const [timeLeft, setTimeLeft] = useState<number>(0);
   const [opponentChars, setOpponentChars] = useState<number>(0);
-  const [language, setLanguage] = useState<"javascript" | "python" | "java">("javascript");
+  const [language, setLanguage] = useState<"javascript" | "python" | "java">(
+    "javascript",
+  );
   const [chatInput, setChatInput] = useState<string>("");
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [aiFeedback, setAiFeedback] = useState<AiFeedbackItem[]>([]);
+  const [submitPending, setSubmitPending] = useState<boolean>(false);
+  const [submitMessage, setSubmitMessage] = useState<string>("");
 
   const currentOpponent = useMemo(() => {
     if (!battle || !user) {
@@ -97,34 +131,53 @@ function App() {
   }, [phase, navigate]);
 
   useEffect(() => {
-    const storedToken = localStorage.getItem(TOKEN_KEY);
-    if (!storedToken) {
-      setPhase("auth");
+    if (!token) {
       return;
     }
 
-    setToken(storedToken);
-    getMe(storedToken)
+    getMe(token)
       .then((me) => {
         setUser(me);
-        setPhase("dashboard");
+        setPhase(me.role === "recruiter" ? "recruiter" : "dashboard");
       })
       .catch(() => {
+        const fallbackState = authBootstrapFailureState();
         localStorage.removeItem(TOKEN_KEY);
-        setToken("");
+        setToken(fallbackState.token);
         setUser(null);
-        setPhase("auth");
+        setPhase(fallbackState.phase);
       });
-  }, []);
+  }, [token]);
 
   useEffect(() => {
+    if (
+      (phase !== "dashboard" && phase !== "result") ||
+      user?.role === "recruiter"
+    ) {
+      return;
+    }
+
+    getLeaderboard()
+      .then(setLeaderboard)
+      .catch(() => undefined);
+    getTournaments()
+      .then(setTournaments)
+      .catch(() => undefined);
+  }, [phase, user?.role]);
+
+  useEffect(() => {
+    if (!token || !user || user.role === "recruiter") {
+      return;
+    }
+
     if (phase !== "dashboard" && phase !== "result") {
       return;
     }
 
-    getLeaderboard().then(setLeaderboard).catch(() => undefined);
-    getTournaments().then(setTournaments).catch(() => undefined);
-  }, [phase]);
+    getMyAiFeedback(token, 5)
+      .then(setAiFeedback)
+      .catch(() => undefined);
+  }, [phase, token, user]);
 
   useEffect(() => {
     if (!battle) {
@@ -155,11 +208,16 @@ function App() {
     setResult(null);
     setSubmissions([]);
     setOpponentChars(0);
-    setCode("function solve(input) {\n  // write your solution\n  return input\n}");
+    setCode(
+      "function solve(input) {\n  // write your solution\n  return input\n}",
+    );
     setTimeLeft(0);
     setLanguage("javascript");
     setChatInput("");
     setChatMessages([]);
+    setConnectionStatus("");
+    setSubmitPending(false);
+    setSubmitMessage("");
   }
 
   function disconnectSocket() {
@@ -170,21 +228,60 @@ function App() {
     socket.emit("queue:leave");
     socket.disconnect();
     setSocket(null);
+    setConnectionStatus("");
+  }
+
+  function buildSubmissionMessage(payload: SubmissionMessage): string {
+    const verdict = String(payload.verdict || "").toLowerCase();
+    if (verdict === "accepted") {
+      return "Accepted. Great work.";
+    }
+    if (verdict === "wrong-answer") {
+      return "Wrong answer. Review expected output and retry.";
+    }
+    if (verdict === "compile-error") {
+      return `Compile error: ${payload.stderr || payload.status || "Fix syntax and submit again."}`;
+    }
+    if (verdict === "runtime-error") {
+      return `Runtime error: ${payload.stderr || payload.status || "Check logic and edge cases."}`;
+    }
+    if (verdict === "invalid-language" || verdict === "unsupported-language") {
+      return `Invalid language: ${payload.stderr || payload.status || "Pick a supported language."}`;
+    }
+    if (payload.status) {
+      return payload.status;
+    }
+    return payload.passed ? "Accepted" : "Submission processed";
   }
 
   function handleAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
 
-    const action = isRegisterMode ? register : login;
-    action(username.trim(), password)
+    const trimmedUsername = username.trim();
+    const authRequest = isRegisterMode
+      ? register(trimmedUsername, password, {
+          role,
+          primaryLanguages: languages
+            .split(",")
+            .map((item) => item.trim().toLowerCase())
+            .filter(Boolean)
+            .slice(0, 8),
+        })
+      : login(trimmedUsername, password);
+
+    authRequest
       .then((response) => {
         localStorage.setItem(TOKEN_KEY, response.token);
         setToken(response.token);
         setUser(response.user);
         setUsername("");
         setPassword("");
-        setPhase("dashboard");
+        setRole("developer");
+        setLanguages("javascript");
+        setPhase(
+          response.user.role === "recruiter" ? "recruiter" : "dashboard",
+        );
       })
       .catch((authError: Error) => {
         setError(authError.message);
@@ -196,6 +293,10 @@ function App() {
       return;
     }
 
+    if (socket) {
+      disconnectSocket();
+    }
+
     setError("");
     resetBattleState();
 
@@ -205,40 +306,167 @@ function App() {
     });
 
     socketConnection.on("connect", () => {
+      setConnectionStatus("Connected");
+      setError("");
       socketConnection.emit("queue:join", { difficulty });
-      setQueueStatus("waiting");
+      setQueueStatus(
+        describeQueueStatus({ status: "waiting", difficulty, queueSize: 1 }),
+      );
       setPhase("queue");
     });
 
-    socketConnection.on("queue:status", (payload: { status: string }) => {
-      setQueueStatus(payload.status);
+    socketConnection.on(
+      "queue:status",
+      (payload: { status: string; queueSize?: number }) => {
+        setQueueStatus(
+          describeQueueStatus({
+            status: payload.status,
+            difficulty,
+            queueSize: payload.queueSize,
+          }),
+        );
+        if (payload.status === "waiting") {
+          setConnectionStatus("Connected to queue");
+        }
+      },
+    );
+
+    socketConnection.on("queue:error", (payload: SocketErrorPayload) => {
+      setError(formatSocketError(payload, "Queue request failed"));
+      setConnectionStatus("Queue error. Review request and retry.");
     });
 
     socketConnection.on("battle:ready", (payload: BattleReadyPayload) => {
+      setQueueStatus("Match found");
       setBattle(payload);
-      setTimeLeft(Math.max(0, Math.floor((payload.endsAt - Date.now()) / 1000)));
+      setTimeLeft(
+        Math.max(0, Math.floor((payload.endsAt - Date.now()) / 1000)),
+      );
+      setConnectionStatus("Live battle connected");
+      setSubmitPending(false);
+      setSubmitMessage("");
       setPhase("battle");
     });
 
-    socketConnection.on("battle:opponent-typing", (payload: { chars: number }) => {
-      setOpponentChars(payload.chars);
+    socketConnection.on("battle:state", (payload: BattleStatePayload) => {
+      setBattle((prev) => {
+        if (!prev) {
+          return {
+            roomId: payload.roomId,
+            difficulty: payload.difficulty,
+            startedAt: payload.startedAt,
+            endsAt: payload.endsAt,
+            problem: payload.problem,
+            players: payload.players,
+          };
+        }
+
+        return {
+          ...prev,
+          players: payload.players,
+          startedAt: payload.startedAt,
+          endsAt: payload.endsAt,
+        };
+      });
+      setChatMessages(payload.chats || []);
+      setSubmissions(payload.submissions || []);
+      setTimeLeft(
+        Math.max(0, Math.floor((payload.endsAt - Date.now()) / 1000)),
+      );
+      setConnectionStatus("Reconnected to battle and restored state");
+      setSubmitPending(false);
+      setPhase("battle");
     });
 
-    socketConnection.on("battle:submission-result", (payload: SubmissionMessage) => {
-      setSubmissions((prev) => [...prev, payload]);
-    });
+    socketConnection.on(
+      "battle:presence",
+      (payload: { userId: string; connected: boolean }) => {
+        setBattle((prev) => {
+          if (!prev) {
+            return prev;
+          }
+
+          return {
+            ...prev,
+            players: prev.players.map((player) =>
+              player.userId === payload.userId
+                ? { ...player, connected: payload.connected }
+                : player,
+            ),
+          };
+        });
+      },
+    );
+
+    socketConnection.on(
+      "battle:opponent-typing",
+      (payload: { chars: number }) => {
+        setOpponentChars(payload.chars);
+      },
+    );
+
+    socketConnection.on(
+      "battle:submission-result",
+      (payload: SubmissionMessage) => {
+        setSubmissions((prev) => [...prev, payload]);
+        if (payload.userId === user?.id) {
+          setSubmitPending(false);
+          setSubmitMessage(buildSubmissionMessage(payload));
+        }
+      },
+    );
+
+    socketConnection.on(
+      "battle:room-active",
+      (_payload: { roomId: string; reason?: string; endsAt?: number }) => {
+        setConnectionStatus("Room active. Keep coding.");
+      },
+    );
 
     socketConnection.on("battle:finished", (payload: BattleFinishedPayload) => {
       setResult(payload);
+      setConnectionStatus("");
+      setSubmitPending(false);
+      setSubmitMessage("Battle finalized. Redirecting to results.");
       setPhase("result");
       if (token) {
-        getMe(token).then(setUser).catch(() => undefined);
+        getMe(token)
+          .then(setUser)
+          .catch(() => undefined);
       }
+    });
+
+    socketConnection.on("disconnect", (reason) => {
+      if (reason === "io client disconnect") {
+        return;
+      }
+
+      setConnectionStatus("Connection lost, reconnecting...");
+    });
+
+    socketConnection.io.on("reconnect_attempt", () => {
+      setConnectionStatus("Reconnecting...");
+    });
+
+    socketConnection.io.on("reconnect", () => {
+      setConnectionStatus("Reconnected. Restoring battle state...");
     });
 
     socketConnection.on("connect_error", (socketError: Error) => {
       setError(socketError.message || "Unable to connect to server");
       setPhase("dashboard");
+    });
+
+    socketConnection.on("battle:error", (payload: SocketErrorPayload) => {
+      setError(formatSocketError(payload, "Battle request failed"));
+      if (
+        payload?.code === "INVALID_LANGUAGE" ||
+        payload?.code === "ROOM_NOT_ACTIVE" ||
+        payload?.code === "INVALID_SUBMISSION_PAYLOAD" ||
+        payload?.code === "SUBMIT_RATE_LIMITED"
+      ) {
+        setSubmitPending(false);
+      }
     });
 
     socketConnection.on("battle:chat", (payload: ChatMessage) => {
@@ -250,14 +478,18 @@ function App() {
 
   function leaveQueue() {
     disconnectSocket();
-    setQueueStatus("idle");
-    setPhase("dashboard");
+    setQueueStatus(describeQueueStatus({ status: "idle", difficulty }));
+    setPhase(user?.role === "recruiter" ? "recruiter" : "dashboard");
   }
 
   function submitCode() {
-    if (!socket || !battle) {
+    if (!socket || !battle || submitPending) {
       return;
     }
+
+    setSubmitPending(true);
+    setSubmitMessage("Submitting...");
+    setError("");
 
     socket.emit("battle:submit", {
       roomId: battle.roomId,
@@ -288,6 +520,7 @@ function App() {
     localStorage.removeItem(TOKEN_KEY);
     setToken("");
     setUser(null);
+    setAiFeedback([]);
     setPhase("auth");
     resetBattleState();
   }
@@ -302,7 +535,8 @@ function App() {
         <p className="eyebrow">DEVARENA</p>
         <h1>Real-time coding duels built for interview pressure.</h1>
         <p>
-          Practice in live 1v1 battles, watch opponent momentum, and sharpen speed under clock constraints.
+          Practice in live 1v1 battles, watch opponent momentum, and sharpen
+          speed under clock constraints.
         </p>
         <p className="hint">Demo account: demo / password123</p>
       </section>
@@ -331,6 +565,30 @@ function App() {
               required
             />
           </label>
+          {isRegisterMode ? (
+            <>
+              <label>
+                Account Type
+                <select
+                  value={role}
+                  onChange={(event) =>
+                    setRole(event.target.value as "developer" | "recruiter")
+                  }
+                >
+                  <option value="developer">Developer</option>
+                  <option value="recruiter">Recruiter</option>
+                </select>
+              </label>
+              <label>
+                Primary Languages (comma separated)
+                <input
+                  value={languages}
+                  onChange={(event) => setLanguages(event.target.value)}
+                  placeholder="javascript, python"
+                />
+              </label>
+            </>
+          ) : null}
           <button type="submit" className="primary-btn">
             {isRegisterMode ? "Register" : "Login"}
           </button>
@@ -340,7 +598,9 @@ function App() {
           className="link-btn"
           onClick={() => setIsRegisterMode((prev) => !prev)}
         >
-          {isRegisterMode ? "Already have an account? Login" : "New here? Register"}
+          {isRegisterMode
+            ? "Already have an account? Login"
+            : "New here? Register"}
         </button>
         {error ? <p className="error-text">{error}</p> : null}
       </section>
@@ -354,6 +614,10 @@ function App() {
         <h2>
           {user?.username} • {user?.rating ?? 1200} ELO
         </h2>
+        <p className="hint">
+          {(user?.role || "developer").toUpperCase()}
+          {user?.tier ? ` • ${user.tier}` : ""}
+        </p>
       </div>
       <button type="button" className="ghost-btn" onClick={logout}>
         Logout
@@ -394,14 +658,7 @@ function App() {
 
         <article className="card leaderboard">
           <h3>Leaderboard</h3>
-          <ol>
-            {leaderboard.map((entry) => (
-              <li key={entry.id}>
-                <span>{entry.username}</span>
-                <span>{entry.rating}</span>
-              </li>
-            ))}
-          </ol>
+          <Leaderboard entries={leaderboard} />
         </article>
 
         <article className="card leaderboard">
@@ -415,7 +672,59 @@ function App() {
             ))}
           </ol>
         </article>
+
+        <article className="card leaderboard">
+          <h3>Recent Matches</h3>
+          <ol>
+            {(user?.recentMatches || []).length === 0 ? (
+              <li>
+                <span>No matches yet</span>
+                <span>-</span>
+              </li>
+            ) : (
+              (user?.recentMatches || []).map((entry) => (
+                <li key={`${entry.roomId}-${entry.endedAt}`}>
+                  <span>
+                    {entry.result.toUpperCase()} vs {entry.opponentUsername}
+                  </span>
+                  <span>
+                    {entry.ratingDelta >= 0
+                      ? `+${entry.ratingDelta}`
+                      : entry.ratingDelta}
+                  </span>
+                </li>
+              ))
+            )}
+          </ol>
+        </article>
+
+        <article className="card leaderboard">
+          <h3>Recent AI Coaching</h3>
+          <ol>
+            {aiFeedback.length === 0 ? (
+              <li>
+                <span>No AI coaching yet</span>
+                <span>-</span>
+              </li>
+            ) : (
+              aiFeedback.map((entry) => (
+                <li key={entry.id}>
+                  <span>{entry.summary}</span>
+                  <span>{entry.qualityScore ?? "N/A"}</span>
+                </li>
+              ))
+            )}
+          </ol>
+        </article>
       </section>
+      {error ? <p className="error-text">{error}</p> : null}
+    </main>
+  );
+
+  const recruiterView = (
+    <main className="container app-layout">
+      {shellHeader}
+      <RecruiterPortal token={token} onError={setError} />
       {error ? <p className="error-text">{error}</p> : null}
     </main>
   );
@@ -427,6 +736,7 @@ function App() {
         <h3>Searching for Opponent</h3>
         <p>Difficulty: {difficulty}</p>
         <p>Status: {queueStatus}</p>
+        {connectionStatus ? <p className="hint">{connectionStatus}</p> : null}
         <button type="button" className="ghost-btn" onClick={leaveQueue}>
           Cancel Queue
         </button>
@@ -441,7 +751,12 @@ function App() {
       <section className="battle-grid">
         <article className="card">
           <h3>{battle?.problem.title}</h3>
-          <p className="hint">Source: {battle?.problem.source === "ai" ? "AI-generated" : "Problem library"}</p>
+          <p className="hint">
+            Source:{" "}
+            {battle?.problem.source === "ai"
+              ? "AI-generated"
+              : "Problem library"}
+          </p>
           <p>{battle?.problem.description}</p>
           <h4>Constraints</h4>
           <ul>
@@ -464,13 +779,20 @@ function App() {
             <span className="timer">{timeLeft}s</span>
           </div>
           <p>Opponent: {currentOpponent?.username ?? "Unknown"}</p>
+          <p>
+            Opponent connection:{" "}
+            {currentOpponent?.connected === false ? "reconnecting" : "online"}
+          </p>
           <p>Opponent activity: {opponentChars} chars</p>
+          {connectionStatus ? <p className="hint">{connectionStatus}</p> : null}
           <label>
             Language
             <select
               value={language}
               onChange={(event) =>
-                setLanguage(event.target.value as "javascript" | "python" | "java")
+                setLanguage(
+                  event.target.value as "javascript" | "python" | "java",
+                )
               }
             >
               <option value="javascript">JavaScript</option>
@@ -493,9 +815,15 @@ function App() {
               }}
             />
           </div>
-          <button type="button" className="primary-btn" onClick={submitCode}>
-            Submit Code
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={submitCode}
+            disabled={submitPending}
+          >
+            {submitPending ? "Submitting..." : "Submit Code"}
           </button>
+          {submitMessage ? <p className="hint">{submitMessage}</p> : null}
           <div className="chat-wrap">
             <div className="chat-log">
               {chatMessages.map((item, index) => (
@@ -518,8 +846,30 @@ function App() {
           <div className="submission-log">
             {submissions.map((item, index) => (
               <p key={`${item.userId}-${index}`}>
-                {item.userId === user?.id ? "You" : "Opponent"} submitted: {item.passed ? "Accepted" : "Wrong Answer"}
+                {item.userId === user?.id ? "You" : "Opponent"} submitted:{" "}
+                {item.verdict === "accepted"
+                  ? "Accepted"
+                  : item.verdict === "wrong-answer"
+                    ? "Wrong Answer"
+                    : item.verdict === "compile-error"
+                      ? "Compile Error"
+                      : item.verdict === "runtime-error"
+                        ? "Runtime Error"
+                        : item.verdict === "invalid-language" ||
+                            item.verdict === "unsupported-language"
+                          ? "Invalid Language"
+                          : item.passed
+                            ? "Accepted"
+                            : "Rejected"}
                 {item.engine ? ` (${item.engine})` : ""}
+                {item.status ? ` • ${item.status}` : ""}
+                {item.runtime !== null && item.runtime !== undefined
+                  ? ` • ${item.runtime}s`
+                  : ""}
+                {item.memory !== null && item.memory !== undefined
+                  ? ` • ${item.memory}KB`
+                  : ""}
+                {item.stderr ? ` • ${item.stderr}` : ""}
               </p>
             ))}
           </div>
@@ -529,11 +879,17 @@ function App() {
     </main>
   );
 
+  const resultTitle = result?.winnerId
+    ? result.winnerId === user?.id
+      ? "Victory"
+      : "Defeat"
+    : "Draw";
+
   const resultView = (
     <main className="container app-layout">
       {shellHeader}
       <section className="card result-card">
-        <h3>{result?.winnerId === user?.id ? "Victory" : "Defeat"}</h3>
+        <h3>{resultTitle}</h3>
         <p>Reason: {result?.reason}</p>
         {result?.ai ? (
           <div className="ai-feedback">
@@ -578,6 +934,7 @@ function App() {
     <Routes>
       <Route path="/auth" element={authView} />
       <Route path="/dashboard" element={dashboardView} />
+      <Route path="/recruiter" element={recruiterView} />
       <Route path="/queue" element={queueView} />
       <Route path="/battle" element={battleView} />
       <Route path="/result" element={resultView} />

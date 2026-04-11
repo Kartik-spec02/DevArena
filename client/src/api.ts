@@ -1,17 +1,65 @@
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
+export const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
 
 export type User = {
   id: string;
   username: string;
+  role: "developer" | "recruiter" | "admin";
+  primaryLanguages?: string[];
+  tier?: "Bronze" | "Silver" | "Gold" | "Platinum";
   rating: number;
   wins: number;
   losses: number;
   matchesPlayed: number;
+  recentMatches?: MatchSummary[];
+};
+
+export type MatchSummary = {
+  roomId: string;
+  opponentId: string;
+  opponentUsername: string;
+  result: "win" | "loss";
+  reason: string;
+  ratingBefore: number;
+  ratingAfter: number;
+  ratingDelta: number;
+  endedAt: string;
 };
 
 export type AuthResponse = {
   token: string;
   user: User;
+};
+
+export type AiFeedbackItem = {
+  id: string;
+  roomId: string;
+  summary: string;
+  winnerReason: string;
+  strengths: string;
+  weaknesses: string;
+  suggestions: string;
+  qualityScore: number | null;
+  generatedAt: string;
+};
+
+export type RecruiterCandidate = {
+  id: string;
+  username: string;
+  rating: number;
+  tier: "Bronze" | "Silver" | "Gold" | "Platinum";
+  wins: number;
+  losses: number;
+  matchesPlayed: number;
+  winRate: number;
+  primaryLanguages: string[];
+  aiHighlight: {
+    summary: string;
+    suggestions: string;
+    strengths: string;
+    qualityScore: number | null;
+    generatedAt: string;
+  } | null;
 };
 
 export type LeaderboardUser = {
@@ -36,6 +84,8 @@ export type Problem = {
 export type BattlePlayer = {
   userId: string;
   username: string;
+  rating?: number;
+  connected?: boolean;
 };
 
 export type BattleReadyPayload = {
@@ -50,7 +100,7 @@ export type BattleReadyPayload = {
 export type BattleFinishedPayload = {
   roomId: string;
   reason: string;
-  winnerId: string;
+  winnerId: string | null;
   ai?: {
     summary: string;
     winnerReason: string;
@@ -96,24 +146,40 @@ async function request<T>(
   const data = await response.json();
 
   if (!response.ok) {
-    const message = typeof data?.message === "string" ? data.message : "Request failed";
+    const message =
+      typeof data?.message === "string" ? data.message : "Request failed";
     throw new Error(message);
   }
 
   return data as T;
 }
 
-export function login(username: string, password: string): Promise<AuthResponse> {
+export function login(
+  username: string,
+  password: string,
+): Promise<AuthResponse> {
   return request<AuthResponse>("/auth/login", {
     method: "POST",
     body: JSON.stringify({ username, password }),
   });
 }
 
-export function register(username: string, password: string): Promise<AuthResponse> {
+export function register(
+  username: string,
+  password: string,
+  options?: {
+    role?: "developer" | "recruiter";
+    primaryLanguages?: string[];
+  },
+): Promise<AuthResponse> {
   return request<AuthResponse>("/auth/register", {
     method: "POST",
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({
+      username,
+      password,
+      role: options?.role,
+      primaryLanguages: options?.primaryLanguages,
+    }),
   });
 }
 
@@ -127,4 +193,40 @@ export function getLeaderboard(): Promise<LeaderboardUser[]> {
 
 export function getTournaments(): Promise<Tournament[]> {
   return request<Tournament[]>("/tournaments", { method: "GET" });
+}
+
+export function getMyAiFeedback(
+  token: string,
+  limit = 20,
+): Promise<AiFeedbackItem[]> {
+  const search = new URLSearchParams({ limit: String(limit) });
+  return request<AiFeedbackItem[]>(
+    `/users/me/ai-feedback?${search.toString()}`,
+    { method: "GET" },
+    token,
+  );
+}
+
+export function getRecruiterCandidates(
+  token: string,
+  filters: {
+    tier?: "Bronze" | "Silver" | "Gold" | "Platinum";
+    language?: string;
+    limit?: number;
+  } = {},
+): Promise<RecruiterCandidate[]> {
+  const search = new URLSearchParams();
+  if (filters.tier) {
+    search.set("tier", filters.tier);
+  }
+  if (filters.language) {
+    search.set("language", filters.language);
+  }
+  search.set("limit", String(filters.limit || 30));
+
+  return request<RecruiterCandidate[]>(
+    `/recruiter/candidates?${search.toString()}`,
+    { method: "GET" },
+    token,
+  );
 }
